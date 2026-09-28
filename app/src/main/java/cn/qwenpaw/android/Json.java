@@ -35,5 +35,11 @@ public final class Json {
         }
         return v.toString();
     }
+    /** Android's optString returns "null" for JSON null; server Optional fields must fall back instead. */
+    public static String str(JSONObject o, String k, String fallback) {
+        if (o == null || !o.has(k) || o.isNull(k)) return fallback;
+        return o.optString(k, fallback);
+    }
+    public static String str(JSONObject o, String k) { return str(o, k, ""); }
     public static JSONObject copy(JSONObject o) { return object(parse(o.toString())); }
 }

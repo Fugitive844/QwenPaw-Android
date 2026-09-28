@@ -13,7 +13,9 @@ public final class ApiClient {
     private static final OkHttpClient HTTP=new OkHttpClient.Builder().connectTimeout(20,TimeUnit.SECONDS)
         .readTimeout(90,TimeUnit.SECONDS).writeTimeout(90,TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build();
-    private static final OkHttpClient STREAM=HTTP.newBuilder().readTimeout(70,TimeUnit.SECONDS).build();
+    // QwenPaw SSE has no keepalive and tools/approvals can be silent for minutes; ChatController's
+    // watchdog checks /chats/{id}/status instead of letting a socket timeout kill a healthy run.
+    private static final OkHttpClient STREAM=HTTP.newBuilder().readTimeout(0,TimeUnit.SECONDS).build();
     public ApiClient(String base,String token,String agent) { this.base=base;this.token=token;this.agent=agent; }
     public static String enc(String s) { try {return java.net.URLEncoder.encode(s,"UTF-8").replace("+","%20");}catch(java.io.UnsupportedEncodingException impossible){throw new AssertionError(impossible);} }
     public String url(String path) { return base+"/api"+path; }

@@ -185,7 +185,7 @@ public final class MainActivity extends AppCompatActivity implements ChatControl
         if(activePanel!=null&&panelScope!=c.scope()){activePanel.dismiss();}else if(panelRefresh!=null)panelRefresh.run();
         if(!c.loggedIn){if(!screen.equals("login") && !screen.equals("connecting"))showLogin();if(status!=null)status.setText(c.status);return;}
         if(screen.equals("connecting")){showChat();return;}if(!screen.equals("chat"))return;
-        title.setText(c.chat==null?"QwenPaw":c.chat.optString("name","新对话"));status.setText(c.status+(c.uploads>0?" · 正在上传 "+c.uploads+" 个文件":""));status.setVisibility(c.status.equals("已连接") && c.uploads==0?View.GONE:View.VISIBLE);
+        title.setText(c.chat==null?"QwenPaw":Json.str(c.chat,"name","新对话"));status.setText(c.status+(c.uploads>0?" · 正在上传 "+c.uploads+" 个文件":""));status.setVisibility(c.status.equals("已连接") && c.uploads==0?View.GONE:View.VISIBLE);
         agentButton.setText(agentName());modelButton.setText(currentModelLabel());
         loopButton.setText("Loop · "+loopName(c.selectedLoop));levelButton.setText(levelName(c.approvalLevel));design.tone((MaterialButton)levelButton,levelBackground(c.approvalLevel),levelInk(c.approvalLevel));((MaterialButton)levelButton).setIcon(new Ui.Glyph(levelGlyph(c.approvalLevel),levelInk(c.approvalLevel)));updateUsage();updateSend();
         if(!input.getText().toString().equals(c.draft)){syncing=true;input.setText(c.draft);input.setSelection(input.length());syncing=false;}
@@ -214,10 +214,10 @@ public final class MainActivity extends AppCompatActivity implements ChatControl
         });
     }
     @Override public void notice(String message){if(message!=null)Toast.makeText(this,message,Toast.LENGTH_LONG).show();}
-    private String agentName(){for(int i=0;i<c.agents.length();i++){JSONObject a=c.agents.optJSONObject(i);if(a.optString("id").equals(c.agent))return a.optString("name",c.agent);}return c.agent;}
-    private String currentModelLabel(){String id=c.thinking.optString("model","");if(id.isEmpty()||id.equals("null"))return "选择模型";
-        for(int i=0;i<c.providers.length();i++){JSONObject p=c.providers.optJSONObject(i);if(!p.optString("id").equals(c.thinking.optString("provider_id")))continue;for(String key:List.of("models","extra_models")){JSONArray models=Json.array(p.opt(key));for(int j=0;j<models.length();j++){JSONObject m=models.optJSONObject(j);if(m.optString("id").equals(id))return m.optString("name",id);}}}return c.thinking.optString("model_name",id);}
-    private String loopName(JSONObject mode){String id=mode.optString("id","default");if(mode.optString("source","builtin").equals("builtin"))return switch(id){case "default"->"默认";case "goal"->"目标";case "mission"->"任务";default->mode.optString("name",id);};JSONObject labels=mode.optJSONObject("name_i18n");return labels==null?mode.optString("name",id):labels.optString("zh-CN",labels.optString("zh",mode.optString("name",id)));}
+    private String agentName(){for(int i=0;i<c.agents.length();i++){JSONObject a=c.agents.optJSONObject(i);if(a!=null&&Json.str(a,"id").equals(c.agent))return Json.str(a,"name",c.agent);}return c.agent;}
+    private String currentModelLabel(){String id=Json.str(c.thinking,"model");if(id.isEmpty())return "选择模型";
+        for(int i=0;i<c.providers.length();i++){JSONObject p=c.providers.optJSONObject(i);if(p==null||!Json.str(p,"id").equals(Json.str(c.thinking,"provider_id")))continue;for(String key:List.of("models","extra_models")){JSONArray models=Json.array(p.opt(key));for(int j=0;j<models.length();j++){JSONObject m=models.optJSONObject(j);if(m!=null&&Json.str(m,"id").equals(id))return Json.str(m,"name",id);}}}return Json.str(c.thinking,"model_name",id);}
+    private String loopName(JSONObject mode){String id=Json.str(mode,"id","default");String name=Json.str(mode,"name",id);if(Json.str(mode,"source","builtin").equals("builtin"))return switch(id){case "default"->"默认";case "goal"->"目标";case "mission"->"任务";default->name;};JSONObject labels=mode.optJSONObject("name_i18n");return labels==null?name:Json.str(labels,"zh-CN",Json.str(labels,"zh",name));}
     private String levelName(String level){return switch(level){case "STRICT"->"严格模式";case "SMART"->"智能模式";case "OFF"->"关闭模式";default->"自动模式";};}
     private void agents(){
         ArrayList<JSONObject> data=new ArrayList<>();ArrayList<String> labels=new ArrayList<>();for(int i=0;i<c.agents.length();i++){JSONObject a=c.agents.optJSONObject(i);if(a.optBoolean("enabled",true)&&a.optBoolean("available_in_chat",true)){data.add(a);labels.add(a.optString("name")+"\n"+a.optString("workspace_dir"));}}
@@ -423,7 +423,7 @@ public final class MainActivity extends AppCompatActivity implements ChatControl
         LinearLayout box=column();EditText search=field("搜索历史对话","");box.addView(search);LinearLayout controls=row();Button archive=button(c.archived?"查看未归档":"查看已归档",v->{});controls.addView(archive);controls.addView(new View(this),new LinearLayout.LayoutParams(0,1,1));MaterialButton create=design.button("新建对话","plus",true,v->{});controls.addView(create);box.addView(controls);design.gap(box,8);
         List<JSONObject> snapshot=ChatHistory.sorted(c.chats);
         ListView view=panelList();box.addView(view,new LinearLayout.LayoutParams(-1,0,1));ArrayList<JSONObject> shown=new ArrayList<>(snapshot);ArrayList<String> labels=new ArrayList<>();
-        Runnable populate=()->{labels.clear();for(JSONObject s:shown)labels.add((s.optBoolean("pinned")?"★ ":"")+s.optString("name","New Chat")+"\n"+s.optString("updated_at","")+(s.optString("status").equals("running")?" · 运行中":""));};populate.run();
+        Runnable populate=()->{labels.clear();for(JSONObject s:shown)labels.add((s.optBoolean("pinned")?"★ ":"")+Json.str(s,"name","New Chat")+"\n"+Json.str(s,"updated_at")+(Json.str(s,"status").equals("running")?" · 运行中":""));};populate.run();
         BaseAdapter ad=choiceAdapter(labels);view.setAdapter(ad);
         BottomSheetDialog dialog=sheet("你的对话","继续上次的想法 · 长按对话可管理",box);create.setOnClickListener(v->{dialog.dismiss();c.newChat();});
         archive.setOnClickListener(v->{dialog.dismiss();c.archived=!c.archived;loadHistory(false);});

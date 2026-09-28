@@ -38,7 +38,10 @@ public final class ChatController {
     }
     public boolean thinkingLoading=false;
     private boolean approvalBusy=false, foreground=false;
-    private int reconnectAttempts;
+    private final StreamRecovery recovery=new StreamRecovery();
+    private Runnable watchdogTask;
+    private int pollTick;
+    private long renderCostMs;
     private String pendingReceipt="";
     private boolean compacting=false;
     public long activeContextLimit=0;
@@ -74,9 +77,10 @@ public final class ChatController {
     public long scope() {return generation;}
     public void attach(Listener l) {listener=l;foreground=true;emit(); main.removeCallbacks(poll);main.post(poll);}
     public void detach(Listener l) {if(listener==l) {listener=null;foreground=false;main.removeCallbacks(poll);}}
-    public void emit() {if(listener!=null)listener.changed();}
+    public void emit() {if(listener!=null){long started=SystemClock.uptimeMillis();listener.changed();renderCostMs=SystemClock.uptimeMillis()-started;}}
     public void notice(String text) {if(listener!=null)listener.notice(text);else status=text;}
-    private void throttledEmit() {if(!renderQueued){renderQueued=true;main.postDelayed(()->{renderQueued=false;emit();},100);}}
+    // Long transcripts cost more per render; back off so streaming never saturates the main thread.
+    private void throttledEmit() {if(!renderQueued){renderQueued=true;main.postDelayed(()->{renderQueued=false;emit();},Math.max(100,Math.min(400,renderCostMs*3)));}}
     public <T> void task(Work<T> work,Consumer<T> success) {task(work,success,this::failure);}
     public <T> void task(Work<T> work,Consumer<T> success,Consumer<Exception> failed) {
         long target=generation;ApiClient client=api();
@@ -112,7 +116,7 @@ public final class ChatController {
             selectAgent(chosen,true);
         });
     }
-    private void invalidate() {generation++;turn.reset();cancelRecovery();settleRevision++;chatsRevision++;chatsLoading=false;activeChatList=null;thinkingRevision++;thinkingLoading=false;thinking=new JSONObject();if(stream!=null)stream.cancel();stream=null;running=false;busy=false;approvalBusy=false;uploads=0;reconnectAttempts=0;pendingReceipt="";compacting=false;activeContextLimit=0;commandsLoading=0;commandsError="";}
+    private void invalidate() {generation++;turn.reset();cancelRecovery();settleRevision++;chatsRevision++;chatsLoading=false;activeChatList=null;thinkingRevision++;thinkingLoading=false;thinking=new JSONObject();stopWatchdog();if(stream!=null)stream.cancel();stream=null;running=false;busy=false;approvalBusy=false;uploads=0;recovery.reset();pendingReceipt="";compacting=false;activeContextLimit=0;commandsLoading=0;commandsError="";}
     public void logout() {
         invalidate();vault.clear();prefs.edit().remove("anonymous").remove("lastChat").apply();token="";loggedIn=false;
         chat=null;draft="";attachments.clear();approvals=new JSONArray();transcript.clear();agents=new JSONArray();chats=new JSONArray();status="未连接";emit();
@@ -136,7 +140,7 @@ public final class ChatController {
         if(quiet && chatsLoading)return;
         int revision=++chatsRevision;boolean requestedArchived=archived;chatsLoading=true;
         ChatListRequest request=new ChatListRequest(requestedArchived);request.add(completed,failed);activeChatList=request;
-        String path="/chats?channel=console&archived="+requestedArchived;
+        String path=ChatHistory.listPath(requestedArchived);
         task(a->{Object result=quiet?a.optionalStatus(path):a.call("GET",path,null);
             if(!(result instanceof JSONArray))throw new IOException("服务器返回了无效的对话列表");return (JSONArray)result;
         },r->{
@@ -171,6 +175,8 @@ public final class ChatController {
     private String setting(String kind,String fallback) {return prefs.getString(settingKey(kind),fallback);}
     public void setApprovalLevel(String level) {approvalLevel=level;prefs.edit().putString(settingKey("level"),level).apply();emit();}
     public void saveDraft() {prefs.edit().putString(settingKey("draft"),draft).apply();}
+    private void savePending(String id,JSONArray content) {prefs.edit().putString(settingKey("pending"),ChatHistory.pending(id,content,System.currentTimeMillis()).toString()).apply();}
+    private void clearPending() {if(chat!=null)prefs.edit().remove(settingKey("pending")).apply();}
     public void newChat() {
         refreshWelcomePrompts();
         saveDraft();invalidate();chat=null;transcript.clear();attachments.clear();approvals=new JSONArray();expanded.clear();autoFollow=true;loopActive=false;selectedLoop=new JSONObject();
@@ -179,14 +185,21 @@ public final class ChatController {
     public void open(JSONObject spec) {
         saveDraft();invalidate();chat=Json.copy(spec);transcript.clear();attachments.clear();approvals=new JSONArray();expanded.clear();autoFollow=true;loopActive=false;selectedLoop=new JSONObject();
         draft=setting("draft","");prefs.edit().putString("lastChat",chat.optString("id")).apply();busy=true;status="正在读取对话…";emit();
-        String path="/chats/"+ApiClient.enc(chat.optString("id"));
+        String path=ChatHistory.detailPath(chat.optString("id"));
         task(a->Json.object(a.call("GET",path,null)),r->{
-            busy=false;boolean active="running".equals(r.optString("status")) || "running".equals(spec.optString("status"));
+            busy=false;
+            // Prefer the fresh detail status; the list entry may be stale if the run just ended.
+            boolean active="running".equals(Json.str(r,"status",Json.str(spec,"status")));
             JSONArray history=Json.array(r.opt("messages"));
-            // Persisted and runtime message IDs differ. Keep completed turns, replay the active response once.
-            if(active){int lastUser=-1;for(int i=0;i<history.length();i++)if(Json.object(history.opt(i)).optString("role").equals("user"))lastUser=i;
-                if(lastUser>=0){JSONArray committed=new JSONArray();for(int i=0;i<=lastUser;i++)committed.put(history.opt(i));history=committed;}}
-            transcript.history(history);if(!active)transcript.finish(false);status="已连接";emit();if(active)reconnect();
+            // The server persists a running turn only after it ends, so history holds completed turns only.
+            // Keep all of them, append the locally cached prompt, and let the reconnect replay the response.
+            transcript.history(history);
+            if(active){
+                transcript.beginTurn();
+                JSONObject pending=ChatHistory.pendingToRestore(setting("pending",""),history,System.currentTimeMillis());
+                if(pending!=null){pendingReceipt=Json.str(pending,"id");transcript.addUser(pendingReceipt,Json.array(pending.opt("content")));}
+            } else {transcript.finish(false);clearPending();}
+            status="已连接";emit();if(active)reconnect();
         },e->{busy=false;failure(e);});refreshCatalog();refreshLoop();pollApprovals();
     }
     public void refreshThinking() {
@@ -207,7 +220,7 @@ public final class ChatController {
         task(a->Json.object(a.call("GET","/models/active?scope=effective&agent_id="+ApiClient.enc(a.agent),null)),r->{
             if(revision!=thinkingRevision)return;
             JSONObject slot=Json.object(r.opt("active_llm"));
-            if(slot.optString("model").equals(thinking.optString("model"))&&(thinking.optString("provider_id").isEmpty()||slot.optString("provider_id").equals(thinking.optString("provider_id"))))activeContextLimit=Math.max(0,r.optLong("effective_max_input_length",0));emit();
+            if(Json.str(slot,"model").equals(Json.str(thinking,"model"))&&(Json.str(thinking,"provider_id").isEmpty()||Json.str(slot,"provider_id").equals(Json.str(thinking,"provider_id"))))activeContextLimit=Math.max(0,r.optLong("effective_max_input_length",0));emit();
         },e->{if(e instanceof ApiClient.ApiException a&&a.status==401)failure(e);});
     }
     public void chooseModel(JSONObject model) {
@@ -249,7 +262,7 @@ public final class ChatController {
         String id=UUID.randomUUID().toString();pendingReceipt=id;JSONObject body=identity();JSONArray content=Json.arr(Json.obj("type","text","text",command));
         Json.put(body,"input",Json.arr(Json.obj("role","user","type","message","content",content,"metadata",Json.obj("qwenpaw_client_message_id",id))));
         Json.put(body,"request_context",Json.obj("approval_level",approvalLevel));
-        transcript.beginTurn();transcript.addUser(id,content);autoFollow=true;expanded.clear();reconnectAttempts=0;compacting=command.equals("/compact");startStream(body,false);
+        transcript.beginTurn();transcript.addUser(id,content);savePending(id,content);autoFollow=true;expanded.clear();recovery.reset();compacting=command.equals("/compact");startStream(body,false);
     }
     private void sendExisting() {
         String text=draft;String slash=selectedLoop.optString("slash_command","");
@@ -259,7 +272,7 @@ public final class ChatController {
         String id=UUID.randomUUID().toString();pendingReceipt=id;JSONObject body=identity();
         Json.put(body,"input",Json.arr(Json.obj("role","user","type","message","content",content,"metadata",Json.obj("qwenpaw_client_message_id",id))));
         Json.put(body,"request_context",Json.obj("approval_level",approvalLevel));
-        transcript.beginTurn();transcript.addUser(id,content);draft="";saveDraft();attachments.clear();autoFollow=true;expanded.clear();reconnectAttempts=0;
+        transcript.beginTurn();transcript.addUser(id,content);savePending(id,content);draft="";saveDraft();attachments.clear();autoFollow=true;expanded.clear();recovery.reset();
         startStream(body,false);refreshChats(false);
     }
     private void startStream(JSONObject body,boolean reconnecting) {
@@ -267,22 +280,53 @@ public final class ChatController {
         if(!reconnecting || !turn.active())turn.begin();
         long turnId=turn.id();
         long target=generation;ApiClient client=api();Call call=client.stream(body);stream=call;running=true;status=reconnecting?"正在恢复连接…":compacting?"正在压缩上下文…":"正在回复…";emit();
+        recovery.streamStarted(reconnecting,SystemClock.elapsedRealtime());startWatchdog(turnId,call);
         io.execute(()->{Exception error=null;try{client.consume(call,data->{Object parsed=Json.parse(data);if(!(parsed instanceof JSONObject event))throw new IOException("无法解析服务器流事件");
-            main.post(()->{if(target!=generation || !turn.current(turnId) || stream!=call)return;transcript.accept(event);if(!turn.stopRequested())status=compacting?"正在压缩上下文…":"正在回复…";throttledEmit();});});}
+            main.post(()->{if(target!=generation || !turn.current(turnId) || stream!=call)return;recovery.event(Json.str(event,"type"),SystemClock.elapsedRealtime());transcript.accept(event);if(!turn.stopRequested())status=compacting?"正在压缩上下文…":"正在回复…";throttledEmit();});});}
             catch(Exception e){error=e;}
-            Exception endError=error;main.post(()->{if(target!=generation || !turn.current(turnId) || stream!=call)return;stream=null;
+            Exception endError=error;main.post(()->{if(target!=generation || !turn.current(turnId) || stream!=call)return;stream=null;stopWatchdog();
                 if(endError instanceof ApiClient.ApiException a && (a.status==401 || a.status==403)){running=false;failure(endError);return;}
                 settle(turnId,endError);
             });
         });
     }
+    /** Lightweight run status; servers without /status fall back to the chat detail's status field. */
+    private static String remoteStatus(ApiClient a,String chatId,boolean quick) throws IOException {
+        try{return Json.str(Json.object(quick?a.optionalStatus(ChatHistory.statusPath(chatId)):a.call("GET",ChatHistory.statusPath(chatId),null)),"status");}
+        catch(ApiClient.ApiException e){if(e.status!=404 && e.status!=405)throw e;}
+        return Json.str(Json.object(quick?a.optionalStatus(ChatHistory.detailPath(chatId)):a.call("GET",ChatHistory.detailPath(chatId),null)),"status");
+    }
+    /**
+     * The stream has no read timeout. While it is silent, verify the run periodically: an idle run means the
+     * socket stalled after completion; repeated status failures mean the network is gone. Either way the
+     * stream is cancelled and the normal settle/reconnect path takes over.
+     */
+    private void startWatchdog(long turnId,Call call) {
+        stopWatchdog();long target=generation;
+        watchdogTask=new Runnable(){public void run(){
+            if(target!=generation || !turn.current(turnId) || stream!=call || chat==null){if(watchdogTask==this)watchdogTask=null;return;}
+            if(recovery.idleCheckDue(SystemClock.elapsedRealtime())){
+                String chatId=chat.optString("id");
+                task(a->remoteStatus(a,chatId,true),s->{
+                    if(stream!=call)return;recovery.statusOk();
+                    if(s.equals("idle"))call.cancel();
+                },e->{
+                    if(stream!=call)return;
+                    if(e instanceof ApiClient.ApiException x && x.status==401){failure(e);return;}
+                    if(recovery.statusFailed())call.cancel();
+                });
+            }
+            main.postDelayed(this,StreamRecovery.CHECK_INTERVAL_MS);
+        }};
+        main.postDelayed(watchdogTask,StreamRecovery.CHECK_INTERVAL_MS);
+    }
+    private void stopWatchdog() {if(watchdogTask!=null)main.removeCallbacks(watchdogTask);watchdogTask=null;}
     private void settle(long turnId,Exception error) {
         if(chat==null || !turn.current(turnId) || turn.stopPending())return;
-        String path="/chats/"+ApiClient.enc(chat.optString("id"));
+        String chatId=chat.optString("id");
         long revision=++settleRevision;boolean stopping=turn.stopRequested();
-        task(a->Json.object(stopping?a.optionalStatus(path):a.call("GET",path,null)),r->{
+        task(a->remoteStatus(a,chatId,stopping),remoteStatus->{
             if(!turn.current(turnId) || revision!=settleRevision)return;
-            String remoteStatus=r.optString("status");
             if(turn.stopRequested()) {
                 if(turn.canFinishStop(turnId,remoteStatus,stream!=null && !transcript.cancelled,SystemClock.elapsedRealtime()>=stopDrainUntil))finishStopped(turnId);
                 else scheduleStopCheck(turnId);
@@ -290,9 +334,22 @@ public final class ChatController {
             }
             if(!remoteStatus.equals("idle")) {scheduleReconnect(turnId);return;}
             if(transcript.cancelled){finishStopped(turnId);return;}
+            // Only an idle run needs the full history; running checks stay on the lightweight endpoint.
+            task(a->Json.object(a.call("GET",ChatHistory.detailPath(chatId),null)),r->{
+                if(!turn.current(turnId) || revision!=settleRevision)return;
+                settleIdle(turnId,error,r);
+            },e->settleFailed(turnId,revision,e));
+        },e->settleFailed(turnId,revision,e));
+    }
+    private void settleFailed(long turnId,long revision,Exception e) {
+        if(!turn.current(turnId) || revision!=settleRevision)return;
+        if(e instanceof ApiClient.ApiException a && a.status==401){running=false;failure(e);}
+        else if(turn.stopRequested())scheduleStopCheck(turnId);else scheduleReconnect(turnId);
+    }
+    private void settleIdle(long turnId,Exception error,JSONObject r) {
             JSONArray history=Json.array(r.opt("messages"));
-            boolean receiptFound=pendingReceipt.isEmpty();
-            for(int i=0;i<history.length();i++){JSONObject meta=Json.object(Json.object(history.opt(i)).opt("metadata"));JSONObject original=meta.optJSONObject("metadata");if(original==null)original=meta;if(pendingReceipt.equals(original.optString("qwenpaw_client_message_id")))receiptFound=true;}
+            boolean receiptFound=pendingReceipt.isEmpty() || ChatHistory.hasReceipt(history,pendingReceipt);
+            clearPending();
             if(error!=null&&!receiptFound){turn.finish(turnId);cancelRecovery();running=false;transcript.finish(false);status="发送状态未确认；已保留本地消息。请重连核对，避免重复发送";emit();return;}
             String streamError=transcript.error;
             // Preserve optimistic content if persistence has not caught up; never auto-resubmit a prompt.
@@ -308,7 +365,6 @@ public final class ChatController {
             }
             turn.finish(turnId);cancelRecovery();pendingReceipt="";compacting=false;transcript.error=streamError;transcript.finish(false);running=false;status=!streamError.isEmpty()?"生成失败，请查看错误信息":error==null?"已完成":"连接中断，已读取服务器历史；请核对发送结果";
             if(error!=null)notice(status);emit();refreshLoop();refreshChats(false);pollApprovals();
-        },e->{if(!turn.current(turnId) || revision!=settleRevision)return;if(e instanceof ApiClient.ApiException a && a.status==401){running=false;failure(e);}else if(turn.stopRequested())scheduleStopCheck(turnId);else scheduleReconnect(turnId);});
     }
     private void cancelRecovery() {
         if(reconnectTask!=null)main.removeCallbacks(reconnectTask);reconnectTask=null;
@@ -316,8 +372,9 @@ public final class ChatController {
     }
     private void scheduleReconnect(long turnId) {
         if(!turn.canReconnect(turnId))return;
-        if(reconnectAttempts>=5){status="连接中断，可点击停止或手动重连核对任务状态";emit();return;}
-        int delay=Math.min(8000,1000<<reconnectAttempts++);long target=generation;status="网络中断，正在重连…";emit();
+        // After the fast attempts, keep retrying slowly: long runs outlive short network outages.
+        boolean slow=recovery.slow();long delay=recovery.nextDelay();long target=generation;
+        status=slow?"连接中断，每 30 秒自动重试；也可点击停止或手动重连":"网络中断，正在重连…";emit();
         if(reconnectTask!=null)main.removeCallbacks(reconnectTask);
         reconnectTask=()->{reconnectTask=null;if(target==generation && turn.canReconnect(turnId))reconnect();};main.postDelayed(reconnectTask,delay);
     }
@@ -357,27 +414,36 @@ public final class ChatController {
         turn.finish(turnId);cancelRecovery();settleRevision++;
         // Only detach a stalled subscription after idle was confirmed and the drain grace elapsed.
         Call old=stream;stream=null;if(old!=null)old.cancel();
-        transcript.finish(true);running=false;pendingReceipt="";compacting=false;
+        transcript.finish(true);running=false;pendingReceipt="";clearPending();compacting=false;
         status=confirmed?"已停止":"任务已结束";emit();refreshLoop();refreshChats(false);pollApprovals();
     }
     public void refreshLoop() {
         if(chat==null)return;String path="/loops/status?chat_id="+ApiClient.enc(chat.optString("id"));
         task(a->Json.object(a.call("GET",path,null)),r->{loopActive=!r.optString("state","idle").equals("idle");selectedLoop=loopActive?Json.object(r.opt("mode")):new JSONObject();emit();},e->{});
     }
-    private final Runnable poll=new Runnable(){public void run(){if(foreground && loggedIn){pollApprovals();refreshChats(false,true,null,null);}if(foreground)main.postDelayed(this,3000);}};
+    // Approvals only appear while this chat runs, so poll them every 3s then; idle chats and the list refresh every 15s.
+    private final Runnable poll=new Runnable(){public void run(){
+        if(foreground && loggedIn){boolean slowTick=pollTick++%5==0;if(running || chatListedRunning() || slowTick)pollApprovals();if(slowTick)refreshChats(false,true,null,null);}
+        if(foreground)main.postDelayed(this,3000);}};
+    private boolean chatListedRunning() {
+        if(chat==null)return false;String id=chat.optString("id");
+        for(int i=0;i<chats.length();i++){JSONObject item=chats.optJSONObject(i);if(item!=null && id.equals(Json.str(item,"id")))return "running".equals(Json.str(item,"status"));}
+        return false;
+    }
     public void pollApprovals() {
         if(chat==null || approvalBusy || !loggedIn)return;approvalBusy=true;
         String session=chat.optString("session_id"),owner=agent;
         task(a->Json.object(a.call("GET","/approval/list?session_id="+ApiClient.enc(session),null)),r->{
             approvalBusy=false;JSONArray filtered=new JSONArray(),all=Json.array(r.opt("pending_approvals"));
-            for(int i=0;i<all.length();i++){JSONObject item=all.optJSONObject(i);if(item!=null && item.optString("owner_agent_id",item.optString("agent_id")).equals(owner) && item.optString("root_session_id").equals(session))filtered.put(item);}
+            for(int i=0;i<all.length();i++){JSONObject item=all.optJSONObject(i);if(item!=null && approvalOwner(item).equals(owner) && Json.str(item,"root_session_id").equals(session))filtered.put(item);}
             if(!filtered.toString().equals(approvals.toString())){approvals=filtered;emit();}
         },e->{approvalBusy=false;if(e instanceof ApiClient.ApiException a && a.status==401)failure(e);});
     }
+    static String approvalOwner(JSONObject approval) {return Json.str(approval,"owner_agent_id",Json.str(approval,"agent_id"));}
     public void decide(JSONObject approval,boolean allow,String reason,String scope) {
-        if(chat==null || !approval.optString("root_session_id").equals(chat.optString("session_id")))return;
-        String owner=approval.optString("owner_agent_id",approval.optString("agent_id"));if(!owner.equals(agent))return;
-        JSONObject payload=Json.obj("request_id",approval.optString("request_id"),"session_id",approval.optString("root_session_id"),"reason",reason);
+        if(chat==null || !Json.str(approval,"root_session_id").equals(chat.optString("session_id")))return;
+        String owner=approvalOwner(approval);if(!owner.equals(agent))return;
+        JSONObject payload=Json.obj("request_id",Json.str(approval,"request_id"),"session_id",Json.str(approval,"root_session_id"),"reason",reason);
         if(allow)Json.put(payload,"scope",scope);
         task(a->Json.object(a.call("POST","/approval/"+(allow?"approve":"deny"),payload)),r->{notice(r.optString("message",allow?"已批准":"已拒绝"));pollApprovals();});
     }

@@ -2,6 +2,7 @@ package cn.qwenpaw.android;
 
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.text.Spanned;
 import android.text.TextUtils;
 import com.google.android.material.button.MaterialButton;
 import android.view.*;
@@ -17,6 +18,10 @@ public final class MessageAdapter extends RecyclerView.Adapter<MessageAdapter.Ho
     private final Markwon markdown;
     private List<Transcript.Row> rows=new ArrayList<>();
     private final Map<String,Integer> processScrollPositions=new HashMap<>();
+    // Rebinding on scroll, grouping or follow changes must not re-parse unchanged Markdown.
+    private final Map<String,Spanned> parsedMarkdown=new LinkedHashMap<>(64,0.75f,true){
+        @Override protected boolean removeEldestEntry(Map.Entry<String,Spanned> eldest){return size()>64;}
+    };
     private boolean following=true;
     private static final Pattern MERMAID=Pattern.compile("(?m)^\\s*```mermaid[^\\n]*\\n([\\s\\S]*?)^\\s*```\\s*$");
     public MessageAdapter(MainActivity activity,ChatController controller) {
@@ -98,19 +103,21 @@ public final class MessageAdapter extends RecyclerView.Adapter<MessageAdapter.Ho
         }
         Matcher matcher=MERMAID.matcher(r.text);int end=0;
         while(matcher.find()) {
-            markdown(h.box,r.text.substring(end,matcher.start()),intermediate);String source=matcher.group(1);
+            markdown(h.box,r.text.substring(end,matcher.start()),intermediate,r.done);String source=matcher.group(1);
             if(r.done && source.length()<=50000) {
                 LinearLayout diagramCard=ui.column();diagramCard.setBackground(ui.shape(Color.WHITE,18,Ui.LINE));diagramCard.setClipToOutline(true);ui.gap(diagramCard,8);DiagramView diagram=new DiagramView(activity,source);diagramCard.addView(diagram,new LinearLayout.LayoutParams(-1,activity.dp(250)));
                 MaterialButton zoom=ui.button("放大图表 / 查看源码","search",false,v->activity.diagram(source));ui.tone(zoom,Color.TRANSPARENT,Ui.GREEN);diagramCard.addView(zoom);h.box.addView(diagramCard);ui.gap(h.box,8);
-            } else markdown(h.box,"```mermaid\n"+source+"\n```",intermediate);
+            } else markdown(h.box,"```mermaid\n"+source+"\n```",intermediate,r.done);
             end=matcher.end();
         }
-        markdown(h.box,r.text.substring(end),intermediate);
+        markdown(h.box,r.text.substring(end),intermediate,r.done);
         if(!user && r.done&&!intermediate){LinearLayout actions=ui.row();MaterialButton copy=ui.iconButton("复制回复","copy",v->activity.copy(r.text));ui.tone(copy,Color.TRANSPARENT,Ui.MUTED);actions.addView(copy);h.box.addView(actions);}
         h.box.setOnLongClickListener(v->{activity.copy(r.text);return true;});
     }
-    private void markdown(LinearLayout parent,String source,boolean intermediate){
-        if(source.isBlank())return;TextView text=activity.text("",intermediate?13:15,intermediate?0xff52615a:MainActivity.INK);text.setTextIsSelectable(true);text.setLinkTextColor(Ui.GREEN);text.setLineSpacing(activity.dp(intermediate?3:5),1);text.setPadding(0,activity.dp(2),0,activity.dp(2));markdown.setMarkdown(text,source);
+    private void markdown(LinearLayout parent,String source,boolean intermediate,boolean cache){
+        if(source.isBlank())return;TextView text=activity.text("",intermediate?13:15,intermediate?0xff52615a:MainActivity.INK);text.setTextIsSelectable(true);text.setLinkTextColor(Ui.GREEN);text.setLineSpacing(activity.dp(intermediate?3:5),1);text.setPadding(0,activity.dp(2),0,activity.dp(2));
+        Spanned parsed=parsedMarkdown.get(source);if(parsed==null){parsed=markdown.toMarkdown(source);if(cache)parsedMarkdown.put(source,parsed);}
+        markdown.setParsedMarkdown(text,parsed);
         watchSelection(text);parent.addView(text);
     }
     private void pauseReading(){c.pauseFollow();activity.followChanged();}
