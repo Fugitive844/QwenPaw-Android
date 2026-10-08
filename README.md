@@ -6,9 +6,9 @@ QwenPaw Android 是基于 [QwenPaw](https://github.com/agentscope-ai/QwenPaw) �
 
 支持 Android 8.0（API 26）及以上。应用包名为 `cn.qwenpaw.android.open`。
 
-公开版 **1.0.2**：[GitHub Releases](https://github.com/Fugitive844/QwenPaw-Android/releases/tag/v1.0.2)（含已签名 APK），[Zealot 下载镜像](https://app.gzsuy.vip/download/releases/26)。APK SHA-256：`00e1db6ec6f5e4c213cbebf92f62e57462a5575a6444e210b45476c04ae9c2d1`；签名证书 SHA-256：`5c978fe946796168109911577c3b5ecb85ca4aa947039324dcf203e10615c7ee`。
+公开版 **1.1.0**：[GitHub Releases](https://github.com/Fugitive844/QwenPaw-Android/releases/tag/v1.1.0)（含已签名 APK），[Zealot 下载镜像](https://app.gzsuy.vip/download/releases/27)。APK SHA-256：`bc01462b753a2e3f0b4390892895e06eb244dc4c1186e567e1be1e777be8235d`；签名证书 SHA-256：`5c978fe946796168109911577c3b5ecb85ca4aa947039324dcf203e10615c7ee`。
 
-**服务端兼容性：**1.0.2 以 [QwenPaw v2.2.2-beta.3](https://github.com/agentscope-ai/QwenPaw/releases/tag/v2.2.2-beta.3) 为适配目标。其他 QwenPaw 版本的接口和功能兼容性不作保证，详见 [版本兼容说明](COMPATIBILITY.md)。
+**服务端兼容性：**1.1.0 以 [QwenPaw v2.2.2-beta.3](https://github.com/agentscope-ai/QwenPaw/releases/tag/v2.2.2-beta.3) 为适配目标。其他 QwenPaw 版本的接口和功能兼容性不作保证，详见 [版本兼容说明](COMPATIBILITY.md)。
 
 ## 功能
 

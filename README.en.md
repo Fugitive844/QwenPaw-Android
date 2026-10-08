@@ -6,9 +6,9 @@ QwenPaw Android is a native Android client based on the [QwenPaw](https://github
 
 The app supports Android 8.0 (API 26) and later. Its package ID is `cn.qwenpaw.android.open`.
 
-**Public release 1.0.2:** [GitHub Releases](https://github.com/Fugitive844/QwenPaw-Android/releases/tag/v1.0.2) or the [Zealot mirror](https://app.gzsuy.vip/download/releases/26). APK SHA-256: `00e1db6ec6f5e4c213cbebf92f62e57462a5575a6444e210b45476c04ae9c2d1`; signing certificate SHA-256: `5c978fe946796168109911577c3b5ecb85ca4aa947039324dcf203e10615c7ee`.
+**Public release 1.1.0:** [GitHub Releases](https://github.com/Fugitive844/QwenPaw-Android/releases/tag/v1.1.0) or the [Zealot mirror](https://app.gzsuy.vip/download/releases/27). APK SHA-256: `bc01462b753a2e3f0b4390892895e06eb244dc4c1186e567e1be1e777be8235d`; signing certificate SHA-256: `5c978fe946796168109911577c3b5ecb85ca4aa947039324dcf203e10615c7ee`.
 
-**Server compatibility:** version 1.0.2 targets [QwenPaw v2.2.2-beta.3](https://github.com/agentscope-ai/QwenPaw/releases/tag/v2.2.2-beta.3). Compatibility with other server versions is **not guaranteed**. See the [compatibility matrix](COMPATIBILITY.md).
+**Server compatibility:** version 1.1.0 targets [QwenPaw v2.2.2-beta.3](https://github.com/agentscope-ai/QwenPaw/releases/tag/v2.2.2-beta.3). Compatibility with other server versions is **not guaranteed**. See the [compatibility matrix](COMPATIBILITY.md).
 
 ## Features
 
