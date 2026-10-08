@@ -48,6 +48,15 @@ public final class ChatController {
     public int commandsLoading=0;
     public String commandsError="";
     public String base,token,agent="default",username="",status="未连接",draft="",approvalLevel="AUTO";
+    /** Saved accounts; only the current one has live state, the others keep their token and workspace choice. */
+    public String accountId="";
+    public JSONArray accounts=new JSONArray();
+    private boolean reauthing=false;
+    private long reauthAt=-1,loginAttempt;
+    /** Sign-in form state, separate from the current account's status; signIns counts completed sign-ins. */
+    public boolean signingIn=false;
+    public String loginStatus="";
+    public int signIns;
     public JSONObject chat,thinking=new JSONObject(),selectedLoop=new JSONObject();
     public JSONArray agents=new JSONArray(),chats=new JSONArray(),loops=new JSONArray(),skills=new JSONArray(),providers=new JSONArray(),approvals=new JSONArray();
     public final ArrayList<JSONObject> attachments=new ArrayList<>();
@@ -61,10 +70,11 @@ public final class ChatController {
     private final Random promptRandom=new Random();
     public ChatController(Context context) {
         this.context=context; prefs=context.getSharedPreferences("connection",0); vault=new TokenVault(context);
-        String savedBase=prefs.getString("base","");
-        base=savedBase.isEmpty()?BuildConfig.DEFAULT_SERVER:savedBase; token=vault.read(); username=prefs.getString("username","");
-        loggedIn=!savedBase.isEmpty() && (!token.isEmpty() || prefs.getBoolean("anonymous",false));
-        agent=prefs.getString("agent","default");
+        accounts=Accounts.parse(prefs.getString("accounts","[]"));
+        if(accounts.length()==0)migrateLegacy();
+        JSONObject current=Accounts.find(accounts,prefs.getString("currentAccount",""));
+        if(current==null)current=accounts.optJSONObject(0);
+        if(current!=null)load(current);else base=BuildConfig.DEFAULT_SERVER;
         try(InputStream in=context.getAssets().open("welcome-prompts.json");java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()) {
             byte[] buffer=new byte[4096];int n;while((n=in.read(buffer))!=-1)out.write(buffer,0,n);
             promptCatalog.addAll(WelcomePrompts.parse(out.toString("UTF-8")));
@@ -75,6 +85,48 @@ public final class ChatController {
     void usePrompt(WelcomePrompts.Prompt prompt){draft+=(draft.isEmpty()?"":"\n")+prompt.text();saveDraft();emit();}
     public ApiClient api() {return new ApiClient(base,token,agent);}
     public long scope() {return generation;}
+    /** Single-account installs kept one connection in flat keys; move it into the first saved account. */
+    private void migrateLegacy() {
+        String legacyBase=prefs.getString("base","");if(legacyBase.isEmpty())return;
+        String id=UUID.randomUUID().toString(),user=prefs.getString("username","");
+        JSONObject account=Accounts.create(id,"",legacyBase,user);
+        Json.put(account,"agent",prefs.getString("agent","default"));Json.put(account,"lastChat",prefs.getString("lastChat",""));Json.put(account,"anonymous",prefs.getBoolean("anonymous",false));
+        vault.migrateLegacy(id);
+        Map<String,?> saved=prefs.getAll();SharedPreferences.Editor edit=prefs.edit();
+        for(Map.Entry<String,String> key:Accounts.legacyKeys(saved.keySet(),legacyBase,user,id).entrySet()){if(saved.get(key.getKey()) instanceof String value)edit.putString(key.getValue(),value);edit.remove(key.getKey());}
+        accounts=Json.arr(account);
+        edit.remove("base").remove("username").remove("anonymous").remove("agent").remove("lastChat").putString("accounts",accounts.toString()).putString("currentAccount",id).apply();
+    }
+    private void load(JSONObject account) {
+        accountId=Json.str(account,"id");base=Json.str(account,"base");username=Json.str(account,"username");agent=Json.str(account,"agent","default");
+        token=vault.readToken(accountId);loggedIn=!token.isEmpty() || account.optBoolean("anonymous");chat=null;draft=setting("draft","");
+    }
+    private void saveAccounts() {prefs.edit().putString("accounts",accounts.toString()).putString("currentAccount",accountId).apply();}
+    private void remember(String key,Object value) {JSONObject account=Accounts.find(accounts,accountId);if(account!=null){Json.put(account,key,value);saveAccounts();}}
+    private void forgetSettings(String id) {
+        String prefix=Accounts.settingPrefix(id);SharedPreferences.Editor edit=prefs.edit();
+        for(String key:prefs.getAll().keySet())if(key.startsWith(prefix))edit.remove(key);edit.apply();
+    }
+    private void resetWorkspace() {
+        chat=null;draft="";attachments.clear();approvals=new JSONArray();transcript.clear();expanded.clear();agents=new JSONArray();chats=new JSONArray();
+        loops=new JSONArray();skills=new JSONArray();providers=new JSONArray();selectedLoop=new JSONObject();loopActive=false;archived=false;autoFollow=true;
+    }
+    public String accountLabel() {return Accounts.label(Accounts.find(accounts,accountId));}
+    public boolean signedIn(JSONObject account) {return account.optBoolean("anonymous") || vault.hasToken(Json.str(account,"id"));}
+    public void switchAccount(String id) {
+        JSONObject account=Accounts.find(accounts,id);if(account==null || id.equals(accountId) && loggedIn)return;
+        saveDraft();invalidate();resetWorkspace();load(account);saveAccounts();reauthAt=-1;loginAttempt++;signingIn=false;loginStatus="";
+        status=loggedIn?"正在加载工作区…":"未连接";emit();if(loggedIn)start();
+    }
+    public void renameAccount(String id,String name) {JSONObject account=Accounts.find(accounts,id);if(account==null)return;Json.put(account,"name",name.trim());saveAccounts();emit();}
+    public void removeAccount(String id) {
+        if(Accounts.find(accounts,id)==null)return;
+        vault.forget(id);forgetSettings(id);accounts=Accounts.without(accounts,id);
+        if(!id.equals(accountId)){saveAccounts();emit();return;}
+        invalidate();resetWorkspace();JSONObject next=accounts.optJSONObject(0);
+        if(next!=null)load(next);else{accountId="";base=BuildConfig.DEFAULT_SERVER;username="";token="";agent="default";loggedIn=false;}
+        saveAccounts();status=loggedIn?"正在加载工作区…":"未连接";emit();if(loggedIn)start();
+    }
     public void attach(Listener l) {listener=l;foreground=true;emit(); main.removeCallbacks(poll);main.post(poll);}
     public void detach(Listener l) {if(listener==l) {listener=null;foreground=false;main.removeCallbacks(poll);}}
     public void emit() {if(listener!=null){long started=SystemClock.uptimeMillis();listener.changed();renderCostMs=SystemClock.uptimeMillis()-started;}}
@@ -88,23 +140,79 @@ public final class ChatController {
             catch(Exception e){main.post(()->{if(target==generation)failed.accept(e);});}});
     }
     public void failure(Exception e) {
-        if(e instanceof ApiClient.ApiException a && a.status==401) {logout();notice(a.getMessage());return;}
+        if(e instanceof ApiClient.ApiException a && a.status==401) {expired(a);return;}
         status=e.getMessage()==null?"连接失败":e.getMessage(); notice(status);emit();
     }
+    /** Re-signs in the current account to its server; kept for callers that predate saved accounts. */
     public void login(String address,String user,String password,String manualToken) {
-        invalidate(); loggedIn=false;base=address;token="";busy=true;status="正在连接…";emit();
-        task(a->{
-            JSONObject s=Json.object(a.call("GET","/auth/status",null));
-            if(!manualToken.isEmpty()) { new ApiClient(address,manualToken,"default").call("GET","/auth/verify",null);return Json.obj("token",manualToken,"username",user); }
-            if(!s.optBoolean("enabled",true)) return Json.obj("token","","username","default","anonymous",true);
-            return Json.object(a.call("POST","/auth/login",Json.obj("username",user,"password",password)));
-        },r->{
-            token=r.optString("token","");username=r.optString("username",user);
-            try {if(!token.isEmpty())vault.save(token);else vault.clear();}
-            catch(Exception e){busy=false;failure(new IOException("无法安全保存登录状态",e));return;}
-            prefs.edit().putString("base",base).putString("username",username).putBoolean("anonymous",r.optBoolean("anonymous",false)).remove("lastChat").apply();
-            loggedIn=true;busy=false;agent="default";chat=null;start();
-        },e->{busy=false;failure(e);});
+        login(accountId,Json.str(Accounts.find(accounts,accountId),"name"),address,user,password,manualToken,false);
+    }
+    /**
+     * Signs in to target (a new account when empty). The current account keeps working until the
+     * attempt succeeds, so a wrong password or unreachable server never interrupts it.
+     */
+    public void login(String target,String name,String address,String user,String password,String manualToken,boolean rememberPassword) {
+        long attempt=++loginAttempt;signingIn=true;loginStatus="正在连接…";emit();
+        ApiClient client=new ApiClient(address,"","default");
+        io.execute(()->{JSONObject result=null;Exception failure=null;
+            try {
+                JSONObject s=Json.object(client.call("GET","/auth/status",null));
+                if(!manualToken.isEmpty()) {
+                    JSONObject verified=Json.object(new ApiClient(address,manualToken,"default").call("GET","/auth/verify",null));
+                    result=Json.obj("token",manualToken,"username",user.isEmpty()?Json.str(verified,"username"):user);
+                } else if(!s.optBoolean("enabled",true)) result=Json.obj("token","","username","default","anonymous",true);
+                else {
+                    JSONObject r=Json.object(client.call("POST","/auth/login",Json.obj("username",user,"password",password)));
+                    result=Json.obj("token",Json.str(r,"token"),"username",Json.str(r,"username",user));
+                }
+            }catch(Exception e){failure=e;}
+            JSONObject value=result;Exception error=failure;
+            main.post(()->{if(attempt!=loginAttempt)return;if(error!=null)loginFailed(error);else saveLogin(target,name,address,value,rememberPassword && manualToken.isEmpty()?password:"");});
+        });
+    }
+    /** Drops a pending sign-in, e.g. when the user leaves the form; its result is ignored. */
+    public void cancelLogin() {if(!signingIn)return;loginAttempt++;signingIn=false;loginStatus="";emit();}
+    private void saveLogin(String target,String name,String address,JSONObject r,String password) {
+        String user=Json.str(r,"username"),fresh=Json.str(r,"token");boolean anonymous=r.optBoolean("anonymous",false),keep=!anonymous && !password.isEmpty();
+        JSONObject account=Accounts.match(accounts,address,user),edited=account==null?Accounts.find(accounts,target):null;
+        if(account==null)account=edited;
+        String id=account==null?UUID.randomUUID().toString():Json.str(account,"id");
+        try {if(!fresh.isEmpty())vault.saveToken(id,fresh);else vault.clearToken(id);if(keep)vault.savePassword(id,password);else vault.clearPassword(id);}
+        catch(Exception e){loginFailed(new IOException("无法安全保存登录状态",e));return;}
+        saveDraft();invalidate();
+        if(account==null){account=Accounts.create(id,name,address,user);accounts.put(account);}
+        else if(edited!=null && !(address.equals(Json.str(edited,"base")) && user.equals(Json.str(edited,"username")))) {
+            // Another server or user is another identity; its workspace choice and local drafts must not carry over.
+            forgetSettings(id);Json.put(account,"agent","default");Json.put(account,"lastChat","");
+        }
+        if(!name.isBlank() || id.equals(target))Json.put(account,"name",name.trim());
+        Json.put(account,"base",address);Json.put(account,"username",user);Json.put(account,"anonymous",anonymous);Json.put(account,"remember",keep);
+        resetWorkspace();load(account);saveAccounts();reauthAt=-1;signingIn=false;loginStatus="";signIns++;start();
+    }
+    private void loginFailed(Exception e) {
+        signingIn=false;loginStatus=e instanceof ApiClient.ApiException a && a.status==401?"用户名、密码或访问令牌不正确":e.getMessage()==null?"连接失败":e.getMessage();
+        notice(loginStatus);emit();
+    }
+    private void expired(ApiClient.ApiException e) {
+        if(reauthing)return;
+        long now=SystemClock.elapsedRealtime();String password=accountId.isEmpty() || username.isEmpty()?"":vault.readPassword(accountId);
+        // At most one automatic sign-in per minute, so a server rejecting fresh tokens cannot loop.
+        if(!password.isEmpty() && (reauthAt<0 || now-reauthAt>60000)){reauthAt=now;reauth(password);return;}
+        signOut(false);notice(e.getMessage());
+    }
+    private void reauth(String password) {
+        String id=accountId,user=username;ApiClient signIn=new ApiClient(base,"",agent);
+        saveDraft();invalidate();reauthing=true;busy=true;status="登录已过期，正在自动重新登录…";emit();
+        task(a->Json.object(signIn.call("POST","/auth/login",Json.obj("username",user,"password",password))),r->{
+            reauthing=false;busy=false;String fresh=Json.str(r,"token");
+            try{if(fresh.isEmpty())throw new IOException("服务器未返回登录令牌");vault.saveToken(id,fresh);}
+            catch(Exception e){signOut(false);notice("自动重新登录失败，请手动登录");return;}
+            // Requests sent with the old token while signing in may still fail; drop their results.
+            token=fresh;invalidate();start();
+        },e->{
+            reauthing=false;busy=false;boolean rejected=e instanceof ApiClient.ApiException a && (a.status==401 || a.status==403);
+            signOut(rejected);notice(rejected?"保存的密码已失效，请重新登录":"登录已过期，自动重新登录失败，请检查网络后重新登录");
+        });
     }
     public void start() {
         if(!loggedIn)return;status="正在加载工作区…";emit();
@@ -116,13 +224,21 @@ public final class ChatController {
             selectAgent(chosen,true);
         });
     }
-    private void invalidate() {generation++;turn.reset();cancelRecovery();settleRevision++;chatsRevision++;chatsLoading=false;activeChatList=null;thinkingRevision++;thinkingLoading=false;thinking=new JSONObject();stopWatchdog();if(stream!=null)stream.cancel();stream=null;running=false;busy=false;approvalBusy=false;uploads=0;recovery.reset();pendingReceipt="";compacting=false;activeContextLimit=0;commandsLoading=0;commandsError="";}
-    public void logout() {
-        invalidate();vault.clear();prefs.edit().remove("anonymous").remove("lastChat").apply();token="";loggedIn=false;
-        chat=null;draft="";attachments.clear();approvals=new JSONArray();transcript.clear();agents=new JSONArray();chats=new JSONArray();status="未连接";emit();
+    private void invalidate() {generation++;reauthing=false;turn.reset();cancelRecovery();settleRevision++;chatsRevision++;chatsLoading=false;activeChatList=null;thinkingRevision++;thinkingLoading=false;thinking=new JSONObject();stopWatchdog();if(stream!=null)stream.cancel();stream=null;running=false;busy=false;approvalBusy=false;uploads=0;recovery.reset();pendingReceipt="";compacting=false;activeContextLimit=0;commandsLoading=0;commandsError="";}
+    /** Signs out the current account and forgets its remembered password; the account entry stays saved. */
+    public void logout() {signOut(true);}
+    public void logout(String id) {
+        if(id.equals(accountId)){logout();return;}
+        JSONObject account=Accounts.find(accounts,id);if(account==null)return;
+        vault.forget(id);Json.put(account,"anonymous",false);Json.put(account,"remember",false);saveAccounts();emit();
+    }
+    private void signOut(boolean forgetPassword) {
+        invalidate();
+        if(!accountId.isEmpty()){vault.clearToken(accountId);if(forgetPassword){vault.clearPassword(accountId);remember("remember",false);}remember("anonymous",false);}
+        token="";loggedIn=false;resetWorkspace();status="未连接";emit();
     }
     public void selectAgent(String id,boolean restore) {
-        saveDraft();invalidate();agent=id;prefs.edit().putString("agent",id).apply();chat=null;draft="";attachments.clear();transcript.clear();approvals=new JSONArray();expanded.clear();
+        saveDraft();invalidate();agent=id;remember("agent",id);chat=null;draft=setting("draft","");attachments.clear();transcript.clear();approvals=new JSONArray();expanded.clear();
         thinking=new JSONObject();selectedLoop=new JSONObject();loopActive=false;autoFollow=true;skills=new JSONArray();loops=new JSONArray();providers=new JSONArray();
         refreshCatalog();refreshChats(restore);emit();
     }
@@ -151,7 +267,7 @@ public final class ChatController {
             // Metadata refresh must not replace stream/error status or reset the active conversation.
             if(restore && !running && status.equals("正在加载工作区…"))status="已连接";
             if(changed || !quiet)emit();
-            if(restore) {String last=prefs.getString("lastChat","");for(int i=0;i<r.length();i++){JSONObject item=r.optJSONObject(i);if(item!=null && item.optString("id").equals(last)){open(item);break;}}}
+            if(restore) {String last=Json.str(Accounts.find(accounts,accountId),"lastChat");for(int i=0;i<r.length();i++){JSONObject item=r.optJSONObject(i);if(item!=null && item.optString("id").equals(last)){open(item);break;}}}
             request.finish(true);
         },e->{
             if(revision!=chatsRevision){request.finish(false);return;}chatsLoading=false;activeChatList=null;
@@ -171,20 +287,20 @@ public final class ChatController {
         task(a->Json.array(a.call("GET","/skills",null)),r->{skills=r;commandsLoading--;emit();},e->commandLoadFailed("技能",e));
     }
     private void commandLoadFailed(String name,Exception e){commandsLoading=Math.max(0,commandsLoading-1);commandsError+=(commandsError.isEmpty()?"":"、")+name;if(e instanceof ApiClient.ApiException a&&a.status==401){failure(e);return;}emit();}
-    private String settingKey(String kind) {return base+"|"+username+"|"+agent+"|"+(chat==null?"draft":chat.optString("id"))+"|"+kind;}
+    private String settingKey(String kind) {return Accounts.settingPrefix(accountId)+agent+"|"+(chat==null?"draft":chat.optString("id"))+"|"+kind;}
     private String setting(String kind,String fallback) {return prefs.getString(settingKey(kind),fallback);}
     public void setApprovalLevel(String level) {approvalLevel=level;prefs.edit().putString(settingKey("level"),level).apply();emit();}
-    public void saveDraft() {prefs.edit().putString(settingKey("draft"),draft).apply();}
+    public void saveDraft() {if(!accountId.isEmpty())prefs.edit().putString(settingKey("draft"),draft).apply();}
     private void savePending(String id,JSONArray content) {prefs.edit().putString(settingKey("pending"),ChatHistory.pending(id,content,System.currentTimeMillis()).toString()).apply();}
     private void clearPending() {if(chat!=null)prefs.edit().remove(settingKey("pending")).apply();}
     public void newChat() {
         refreshWelcomePrompts();
         saveDraft();invalidate();chat=null;transcript.clear();attachments.clear();approvals=new JSONArray();expanded.clear();autoFollow=true;loopActive=false;selectedLoop=new JSONObject();
-        draft=setting("draft","");prefs.edit().remove("lastChat").apply();status="新建任务";refreshCatalog();emit();
+        draft=setting("draft","");remember("lastChat","");status="新建任务";refreshCatalog();emit();
     }
     public void open(JSONObject spec) {
         saveDraft();invalidate();chat=Json.copy(spec);transcript.clear();attachments.clear();approvals=new JSONArray();expanded.clear();autoFollow=true;loopActive=false;selectedLoop=new JSONObject();
-        draft=setting("draft","");prefs.edit().putString("lastChat",chat.optString("id")).apply();busy=true;status="正在读取对话…";emit();
+        draft=setting("draft","");remember("lastChat",chat.optString("id"));busy=true;status="正在读取对话…";emit();
         String path=ChatHistory.detailPath(chat.optString("id"));
         task(a->Json.object(a.call("GET",path,null)),r->{
             busy=false;
@@ -245,7 +361,7 @@ public final class ChatController {
     private void ensureChat(Runnable next) {
         if(chat!=null){next.run();return;}busy=true;emit();String sid="console:android-"+UUID.randomUUID();
         task(a->Json.object(a.call("POST","/chats",ChatHistory.newConsoleChat(sid))),r->{
-            prefs.edit().remove(settingKey("draft")).apply();chat=r;busy=false;prefs.edit().putString("lastChat",r.optString("id")).apply();setApprovalLevel(approvalLevel);saveDraft();next.run();
+            prefs.edit().remove(settingKey("draft")).apply();chat=r;busy=false;remember("lastChat",r.optString("id"));setApprovalLevel(approvalLevel);saveDraft();next.run();
         },e->{busy=false;failure(e);});
     }
     public void send() {

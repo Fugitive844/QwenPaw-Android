@@ -37,7 +37,11 @@ public final class MainActivity extends AppCompatActivity implements ChatControl
     private LinearLayout root,approvalBox,attachmentBox;
     private RecyclerView list;
     private MessageAdapter adapter;
-    private TextView status,title;
+    private TextView status,title,accountLine;
+    private LinearLayout titleBox;
+    /** Account the sign-in form edits; empty adds a new one. connectFrom detects a sign-in completed while the form is shown. */
+    private String loginTarget="";
+    private int connectFrom;
     private View empty;
     private EditText input;
     private Button send,follow,modelButton,loopButton,levelButton,agentButton,usageButton;
@@ -63,8 +67,9 @@ public final class MainActivity extends AppCompatActivity implements ChatControl
         if(app.needsRecovery()){openRecovery();return;}
         try {
             c=app.ensureChat();
-            if(state!=null){downloadUrl=state.getString("downloadUrl","");downloadName=state.getString("downloadName","");pickerScope=state.getLong("pickerScope",-1);downloadScope=state.getLong("downloadScope",-1);listState=state.getParcelable("listState");}
-            if(c.loggedIn)showChat();else showLogin();
+            if(state!=null){downloadUrl=state.getString("downloadUrl","");downloadName=state.getString("downloadName","");pickerScope=state.getLong("pickerScope",-1);downloadScope=state.getLong("downloadScope",-1);listState=state.getParcelable("listState");loginTarget=state.getString("loginTarget","");}
+            boolean form=state!=null && "login".equals(state.getString("screen"));
+            if(c.loggedIn && !form)showChat();else showLogin(form?loginTarget:c.accountId);
             if(c.loggedIn && c.agents.length()==0)c.start();
         }catch(RuntimeException e){app.markCrash();openRecovery();}
     }
@@ -74,7 +79,7 @@ public final class MainActivity extends AppCompatActivity implements ChatControl
     @Override protected void onStop(){if(c!=null){c.saveDraft();c.detach(this);}super.onStop();}
     @Override protected void onDestroy(){if(updater!=null)updater.close();if(activePanel!=null)activePanel.dismiss();ui.removeCallbacksAndMessages(null);if(list!=null)list.setAdapter(null);super.onDestroy();}
     @Override public void onSaveInstanceState(Bundle state){
-        state.putString("downloadUrl",downloadUrl);state.putString("downloadName",downloadName);state.putLong("pickerScope",pickerScope);state.putLong("downloadScope",downloadScope);
+        state.putString("downloadUrl",downloadUrl);state.putString("downloadName",downloadName);state.putLong("pickerScope",pickerScope);state.putLong("downloadScope",downloadScope);state.putString("screen",screen);state.putString("loginTarget",loginTarget);
         if(list!=null)state.putParcelable("listState",list.getLayoutManager().onSaveInstanceState());super.onSaveInstanceState(state);
     }
     public int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
@@ -95,38 +100,49 @@ public final class MainActivity extends AppCompatActivity implements ChatControl
     private Spinner spinner(String[] values,int selected){Spinner s=new Spinner(this);ArrayAdapter<String> a=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,values){
         @Override public View getView(int position,View convert,ViewGroup parent){TextView t=design.heading(getItem(position),14);t.setPadding(dp(10),0,0,0);t.setGravity(Gravity.CENTER_VERTICAL);return t;}
     };a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);s.setAdapter(a);s.setSelection(selected);return s;}
-    private void showLogin(){
-        screen="login";LinearLayout outer=column();setRoot(outer);ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setVerticalScrollBarEnabled(false);outer.addView(scroll,new LinearLayout.LayoutParams(-1,-1));LinearLayout form=column();form.setPadding(dp(8),dp(28),dp(8),dp(24));scroll.addView(form);
+    private String loginStatus(){return !c.loginStatus.isEmpty()?c.loginStatus:c.loggedIn?"":c.status;}
+    /** target is the saved account to sign in again or edit; empty adds a new account. */
+    private void showLogin(String target){
+        JSONObject account=Accounts.find(c.accounts,target);if(account==null)target="";
+        if(c.signingIn && !target.equals(loginTarget))c.cancelLogin();
+        screen="login";loginTarget=target;connectFrom=c.signIns;accountLine=null;titleBox=null;if(!c.signingIn)c.loginStatus="";
+        LinearLayout outer=column();setRoot(outer);ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setVerticalScrollBarEnabled(false);outer.addView(scroll,new LinearLayout.LayoutParams(-1,-1));LinearLayout form=column();form.setPadding(dp(8),dp(28),dp(8),dp(24));scroll.addView(form);
         LinearLayout brand=row();ImageView logo=design.icon("paw",ACCENT,32);brand.addView(logo);TextView word=design.heading("QwenPaw",20);word.setPadding(dp(10),0,0,0);brand.addView(word);form.addView(brand);design.gap(form,24);
-        form.addView(design.heading("连接你的智能体",30));design.gap(form,12);TextView subtitle=text("想法、问题和灵感，都从这里开始。",14,MUTED);subtitle.setLineSpacing(dp(4),1);form.addView(subtitle);design.gap(form,12);
-        okhttp3.HttpUrl current=null;try{current=okhttp3.HttpUrl.get(c.base);}catch(Exception ignored){}
+        form.addView(design.heading("连接你的智能体",30));design.gap(form,12);TextView subtitle=text(account!=null?"账户 · "+Accounts.label(account):c.accounts.length()>0?"添加新账户，已保存的账户不受影响。":"想法、问题和灵感，都从这里开始。",14,MUTED);subtitle.setLineSpacing(dp(4),1);form.addView(subtitle);design.gap(form,12);
+        String server=account!=null?Json.str(account,"base"):c.accounts.length()==0?c.base:BuildConfig.DEFAULT_SERVER;
+        okhttp3.HttpUrl current=null;try{current=okhttp3.HttpUrl.get(server);}catch(Exception ignored){}
         label(form,"服务器地址");LinearLayout address=row();address.setBackground(design.shape(Color.WHITE,14,Ui.LINE));
         Spinner protocol=spinner(new String[]{"https","http"},current!=null && current.scheme().equals("http")?1:0);address.addView(protocol,new LinearLayout.LayoutParams(dp(96),dp(54)));
         View divider=new View(this);divider.setBackgroundColor(Ui.LINE);address.addView(divider,new LinearLayout.LayoutParams(dp(1),dp(22)));
         EditText host=field("IP 或域名",current==null?"":current.host());host.setBackgroundColor(Color.TRANSPARENT);host.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);address.addView(host,new LinearLayout.LayoutParams(0,dp(54),1));form.addView(address);
-        label(form,"账号");EditText user=field("用户名",c.username);form.addView(user);
+        label(form,"账号");EditText user=field("用户名",account==null || account.optBoolean("anonymous")?"":Json.str(account,"username"));form.addView(user);
         label(form,"密码");LinearLayout passwordRow=row();passwordRow.setBackground(design.shape(Color.WHITE,14,Ui.LINE));EditText password=field("密码","");password.setBackgroundColor(Color.TRANSPARENT);password.setInputType(129);password.setTransformationMethod(PasswordTransformationMethod.getInstance());passwordRow.addView(password,new LinearLayout.LayoutParams(0,dp(54),1));
         MaterialButton reveal=design.iconButton("显示密码","eye",v->{boolean hidden=password.getTransformationMethod()!=null;password.setTransformationMethod(hidden?null:PasswordTransformationMethod.getInstance());password.setSelection(password.length());v.setContentDescription(hidden?"隐藏密码":"显示密码");});passwordRow.addView(reveal);form.addView(passwordRow);
+        com.google.android.material.checkbox.MaterialCheckBox remember=new com.google.android.material.checkbox.MaterialCheckBox(this);remember.setText("记住密码，登录过期后自动重新登录");remember.setTextSize(13);remember.setTextColor(INK);remember.setMinHeight(dp(48));remember.setChecked(account!=null && account.optBoolean("remember"));form.addView(remember);
+        label(form,"账户名称（可选）");EditText name=field("例如：公司、家里、测试环境",account==null?"":Json.str(account,"name"));form.addView(name);
         LinearLayout advanced=column();advanced.setVisibility(View.GONE);MaterialButton advancedToggle=design.button("高级连接选项","settings",false,v->{advanced.setVisibility(advanced.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE);});design.tone(advancedToggle,Color.TRANSPARENT,MUTED);LinearLayout.LayoutParams toggleParams=new LinearLayout.LayoutParams(-2,dp(48));toggleParams.topMargin=dp(8);form.addView(advancedToggle,toggleParams);form.addView(advanced);
         label(advanced,"端口");EditText port=field("端口（留空使用默认值）",current==null || current.port()==80 || current.port()==443?"":String.valueOf(current.port()));port.setInputType(2);advanced.addView(port);
         label(advanced,"服务器路径");EditText prefix=field("路径前缀（可选，不包含 /api）",current==null?"":current.encodedPath().replaceAll("/+$",""));advanced.addView(prefix);
         label(advanced,"访问令牌");EditText token=field("访问令牌（可选，令牌认证服务器使用）","");token.setInputType(129);token.setTransformationMethod(PasswordTransformationMethod.getInstance());advanced.addView(token);design.gap(advanced,8);
-        status=text(c.status,12,MUTED);status.setPadding(dp(2),dp(4),0,dp(12));form.addView(status);
+        status=text(loginStatus(),12,MUTED);status.setPadding(dp(2),dp(4),0,dp(12));form.addView(status);
         Button connect=design.button("连接服务器","right",true,v->{
-            if(c.busy)return;
+            if(c.signingIn)return;
             try{String baseAddress=ServerAddress.create(protocol.getSelectedItem().toString(),host.getText().toString(),port.getText().toString(),prefix.getText().toString());
-                screen="connecting";c.login(baseAddress,user.getText().toString().trim(),password.getText().toString(),token.getText().toString().trim());password.setText("");token.setText("");
+                c.login(loginTarget,name.getText().toString(),baseAddress,user.getText().toString().trim(),password.getText().toString(),token.getText().toString().trim(),remember.isChecked());password.setText("");token.setText("");
             }catch(Exception e){notice(e.getMessage());}
         });connect.setTextSize(15);form.addView(connect,new LinearLayout.LayoutParams(-1,dp(60)));design.gap(form,16);
-        TextView privacy=text("密码不保存到设备 · 登录令牌加密存储",11,MUTED);privacy.setGravity(Gravity.CENTER);form.addView(privacy);
+        TextView privacy=text("默认不保存密码 · 登录令牌加密存储在本机",11,MUTED);privacy.setGravity(Gravity.CENTER);form.addView(privacy);
         TextView protocolNote=text("建议使用 HTTPS 保护连接",11,MUTED);protocolNote.setGravity(Gravity.CENTER);design.gap(form,6);form.addView(protocolNote);
+        if(c.accounts.length()>0)form.addView(button("切换或添加账户（"+c.accounts.length()+"）",v->accounts()));
         form.addView(button("检查更新 · "+updater.version(),v->updater.check(true)));
-        if(c.loggedIn)form.addView(button("返回聊天",v->showChat()));
+        if(c.loggedIn)form.addView(button("返回聊天",v->{c.cancelLogin();showChat();}));
     }
     private void showChat(){
         screen="chat";approvalSignature="";attachmentSignature="";LinearLayout page=column();setRoot(page);
         LinearLayout top=row();top.addView(design.iconButton("更多选项","more",v->more()));
-        title=design.heading("QwenPaw",17);title.setMaxLines(1);title.setEllipsize(TextUtils.TruncateAt.END);title.setPadding(dp(8),0,dp(8),0);top.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        titleBox=column();titleBox.setGravity(Gravity.CENTER_VERTICAL);titleBox.setPadding(dp(8),0,dp(8),0);titleBox.setBackground(design.ripple(BG,12));titleBox.setOnClickListener(v->accounts());
+        title=design.heading("QwenPaw",17);title.setMaxLines(1);title.setEllipsize(TextUtils.TruncateAt.END);titleBox.addView(title);
+        accountLine=text("",11,MUTED);accountLine.setMaxLines(1);accountLine.setEllipsize(TextUtils.TruncateAt.END);accountLine.setPadding(0,dp(3),0,0);titleBox.addView(accountLine);top.addView(titleBox,new LinearLayout.LayoutParams(0,dp(48),1));
         MaterialButton newChat=design.iconButton("新建对话","new",v->{if(allowNavigation("new-chat"))c.newChat();});newChat.setTooltipText("新建对话");top.addView(newChat);top.addView(design.iconButton("历史对话","clock",v->history()));page.addView(top,new LinearLayout.LayoutParams(-1,dp(56)));
         LinearLayout selectors=row();agentButton=design.chip("工作区","folder",v->agents());modelButton=design.chip("模型","chevron",v->models());modelButton.setContentDescription("模型设置");
         selectors.addView(agentButton,new LinearLayout.LayoutParams(0,dp(48),1));LinearLayout.LayoutParams modelParams=new LinearLayout.LayoutParams(0,dp(48),2);modelParams.leftMargin=dp(8);selectors.addView(modelButton,modelParams);page.addView(selectors);
@@ -183,9 +199,13 @@ public final class MainActivity extends AppCompatActivity implements ChatControl
     }
     @Override public void changed(){
         if(activePanel!=null&&panelScope!=c.scope()){activePanel.dismiss();}else if(panelRefresh!=null)panelRefresh.run();
-        if(!c.loggedIn){if(!screen.equals("login") && !screen.equals("connecting"))showLogin();if(status!=null)status.setText(c.status);return;}
-        if(screen.equals("connecting")){showChat();return;}if(!screen.equals("chat"))return;
-        title.setText(c.chat==null?"QwenPaw":Json.str(c.chat,"name","新对话"));status.setText(c.status+(c.uploads>0?" · 正在上传 "+c.uploads+" 个文件":""));status.setVisibility(c.status.equals("已连接") && c.uploads==0?View.GONE:View.VISIBLE);
+        if(screen.equals("login")){
+            if(c.loggedIn && c.signIns!=connectFrom){showChat();return;}
+            if(status!=null)status.setText(loginStatus());return;
+        }
+        if(!c.loggedIn){showLogin(c.accountId);return;}
+        if(!screen.equals("chat"))return;
+        title.setText(c.chat==null?"QwenPaw":Json.str(c.chat,"name","新对话"));String account=c.accountLabel();accountLine.setText(account);accountLine.setVisibility(account.isEmpty()?View.GONE:View.VISIBLE);titleBox.setContentDescription(title.getText()+(account.isEmpty()?"":"，"+account)+"，切换账户");status.setText(c.status+(c.uploads>0?" · 正在上传 "+c.uploads+" 个文件":""));status.setVisibility(c.status.equals("已连接") && c.uploads==0?View.GONE:View.VISIBLE);
         agentButton.setText(agentName());modelButton.setText(currentModelLabel());
         loopButton.setText("Loop · "+loopName(c.selectedLoop));levelButton.setText(levelName(c.approvalLevel));design.tone((MaterialButton)levelButton,levelBackground(c.approvalLevel),levelInk(c.approvalLevel));((MaterialButton)levelButton).setIcon(new Ui.Glyph(levelGlyph(c.approvalLevel),levelInk(c.approvalLevel)));updateUsage();updateSend();
         if(!input.getText().toString().equals(c.draft)){syncing=true;input.setText(c.draft);input.setSelection(input.length());syncing=false;}
@@ -360,7 +380,7 @@ public final class MainActivity extends AppCompatActivity implements ChatControl
     }
     private void openPage(String key,Intent intent){if(allowNavigation(key))startActivity(intent);}
     private void more(){
-        String[] actions={"个人中心","运行配置","环境变量管理","Token 消耗分析","智能体管理 · 技能","智能体管理 · 工具","全局设置 · 技能池管理","刷新 / 重连","搜索当前对话","导出当前对话","连接设置","退出登录","检查更新 · "+updater.version()};
+        String[] actions={"个人中心","运行配置","环境变量管理","Token 消耗分析","智能体管理 · 技能","智能体管理 · 工具","全局设置 · 技能池管理","刷新 / 重连","搜索当前对话","导出当前对话","切换账户","连接设置","退出登录","检查更新 · "+updater.version()};
         showChoices("对话选项","账号与设置 · 当前对话操作",Arrays.asList(actions),i->{switch(i){
             case 0->openPage("account",new Intent(this,AccountActivity.class));
             case 1,2,3->openPage("settings-"+i,new Intent(this,SettingsActivity.class).putExtra("page",i-1));
@@ -368,9 +388,44 @@ public final class MainActivity extends AppCompatActivity implements ChatControl
             case 5->openPage("tools",new Intent(this,ToolsActivity.class));
             case 6->openPage("skill-pool",new Intent(this,SkillsActivity.class).putExtra("pool",true));
             case 7->{if(allowNavigation("reconnect")){c.refreshCatalog();c.refreshChats(false);if(c.chat!=null)c.reconnect();}}
-            case 8->searchMessages();case 9->exportChat();case 10->showLogin();case 11->c.logout();
-            case 12->updater.check(true);
+            case 8->searchMessages();case 9->exportChat();case 10->accounts();case 11->showLogin(c.accountId);case 12->c.logout();
+            case 13->updater.check(true);
         }});
+    }
+    private void accounts(){
+        if(screen.equals("chat"))hideKeyboard();
+        ArrayList<JSONObject> items=new ArrayList<>();for(int i=0;i<c.accounts.length();i++){JSONObject a=c.accounts.optJSONObject(i);if(a!=null)items.add(a);}
+        LinearLayout box=column();ListView view=panelList();view.setContentDescription("账户列表");box.addView(view,new LinearLayout.LayoutParams(-1,0,1));design.gap(box,12);
+        MaterialButton add=design.button("添加账户","plus",true,v->{});box.addView(add,new LinearLayout.LayoutParams(-1,dp(52)));
+        view.setAdapter(new BaseAdapter(){public int getCount(){return items.size();}public Object getItem(int p){return items.get(p);}public long getItemId(int p){return p;}
+            public View getView(int p,View convert,ViewGroup parent){
+                JSONObject a=items.get(p);boolean current=Json.str(a,"id").equals(c.accountId);
+                LinearLayout item=row();item.setPadding(dp(16),dp(14),dp(12),dp(14));item.setBackground(design.shape(current?Ui.TINT:Color.WHITE,16,0));
+                ImageView icon=design.icon("server",current?ACCENT:MUTED,22);LinearLayout.LayoutParams iconParams=new LinearLayout.LayoutParams(dp(22),dp(22));iconParams.rightMargin=dp(12);item.addView(icon,iconParams);
+                LinearLayout words=column();TextView name=design.heading(Accounts.label(a),14);name.setMaxLines(1);name.setEllipsize(TextUtils.TruncateAt.END);words.addView(name);design.gap(words,5);
+                String user=Json.str(a,"username"),host=Accounts.host(Json.str(a,"base")),state=a.optBoolean("anonymous")?"免登录":c.signedIn(a)?"已登录":"未登录";
+                String where=Json.str(a,"name").isBlank()?"":(user.isEmpty() || a.optBoolean("anonymous")?host:user+" @ "+host)+" · ";
+                TextView detail=text(where+(current?"当前 · ":"")+state,12,MUTED);detail.setMaxLines(2);detail.setEllipsize(TextUtils.TruncateAt.END);words.addView(detail);
+                item.addView(words,new LinearLayout.LayoutParams(0,-2,1));item.addView(design.icon(current?"check":"right",current?ACCENT:MUTED,current?18:16));return item;
+            }});
+        BottomSheetDialog dialog=sheet("账户","点击切换，长按管理。每个账户的服务器、登录状态和对话互不影响",box);
+        add.setOnClickListener(v->{dialog.dismiss();showLogin("");});
+        view.setOnItemClickListener((p,v,i,id)->{dialog.dismiss();switchTo(Json.str(items.get(i),"id"));});
+        view.setOnItemLongClickListener((p,v,i,id)->{dialog.dismiss();accountActions(items.get(i));return true;});
+    }
+    private void switchTo(String id){
+        c.cancelLogin();c.switchAccount(id);
+        if(c.loggedIn){if(!screen.equals("chat"))showChat();}
+        else if(!screen.equals("login") || !loginTarget.equals(c.accountId))showLogin(c.accountId);
+    }
+    private void accountActions(JSONObject account){
+        String id=Json.str(account,"id");List<String> items=new ArrayList<>(List.of("编辑连接","重命名"));if(c.signedIn(account))items.add("退出登录");items.add("删除账户");
+        new MaterialAlertDialogBuilder(this).setTitle(Accounts.label(account)).setItems(items.toArray(new String[0]),(d,i)->{switch(items.get(i)){
+            case "编辑连接"->showLogin(id);
+            case "重命名"->{EditText name=field("账户名称（留空则显示服务器）",Json.str(account,"name"));new MaterialAlertDialogBuilder(this).setTitle("重命名账户").setView(name).setPositiveButton("保存",(x,n)->c.renameAccount(id,name.getText().toString())).setNegativeButton("取消",null).show();}
+            case "退出登录"->new MaterialAlertDialogBuilder(this).setTitle("退出此账户？").setMessage("将清除该账户在本机的登录令牌和记住的密码，账户记录会保留。").setNegativeButton("取消",null).setPositiveButton("退出登录",(x,n)->c.logout(id)).show();
+            default->new MaterialAlertDialogBuilder(this).setTitle("删除此账户？").setMessage("将从本机删除该账户的服务器地址、登录令牌、记住的密码和本地草稿。服务器上的对话不受影响。").setNegativeButton("取消",null).setPositiveButton("删除",(x,n)->{c.removeAccount(id);if(screen.equals("login") && loginTarget.equals(id))showLogin(c.accountId);}).show();
+        }}).show();
     }
     private BottomSheetDialog sheet(String title,String subtitle,View body){
         if(activePanel!=null)activePanel.dismiss();

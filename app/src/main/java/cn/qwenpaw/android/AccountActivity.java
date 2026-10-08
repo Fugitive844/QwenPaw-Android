@@ -61,7 +61,7 @@ public final class AccountActivity extends AppCompatActivity {
     private void showProfile(){
         body.removeAllViews();documentEntry();body.addView(ui.heading("账号资料",18));ui.gap(body,12);
         profile.fields().forEach(this::detail);
-        detail("连接类型",profile.hub?"Hub 多用户账号":profile.passwordAllowed?"独立服务账号":"访问令牌或免登录连接");detail("服务器",api.base);
+        detail("连接类型",profile.hub?"Hub 多用户账号":profile.passwordAllowed?"独立服务账号":"访问令牌或免登录连接");String saved=chat.accountLabel();if(!saved.isEmpty())detail("本机账户",saved);detail("服务器",api.base);
         body.addView(ui.text("仅展示服务器返回的账号资料。邮箱、手机号、头像等资料当前未提供。",12,Ui.MUTED));ui.gap(body,24);
         body.addView(ui.heading("修改密码",18));ui.gap(body,10);
         if(!profile.passwordAllowed){body.addView(ui.text("当前连接没有可修改密码的账号。",13,Ui.MUTED));return;}
