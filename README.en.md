@@ -14,7 +14,8 @@ The app supports Android 8.0 (API 26) and later. Its package ID is `cn.qwenpaw.a
 
 | Area | Implemented features |
 | --- | --- |
-| Connection and account | Custom HTTPS server URL, sign-in, secure token storage, profile and password changes. Remembers the server URL after sign-in; no account or personal server is preset. |
+| Connection and account | Custom HTTPS server URL, sign-in, secure token storage, profile and password changes. No account or personal server is preset. |
+| Multiple accounts | Save several accounts and switch between them to reach different QwenPaw instances. Each account keeps its own server URL, sign-in token, agent selection, last conversation, and local drafts. A password can optionally be remembered (encrypted) per account to sign in again after the token expires. |
 | Chat | Streaming SSE responses, stop and reconnect, search and manage history, pin, archive, rename and delete conversations, search within a conversation, copy messages, and export Markdown. |
 | Models and agents | Switch workspaces and models, show reasoning controls according to server-declared capability, and inspect or adjust agent settings. |
 | Tools and commands | Strict, smart, automatic, and off approval modes; tool approval actions, collapsible tool activity, Loop, and a command palette. |
